@@ -16,7 +16,7 @@
 
 buildPythonApplication {
   pname = "bgremove";
-  version = "1.0.1";
+  version = "1.1.0";
   pyproject = true;
 
   src = ./.;
