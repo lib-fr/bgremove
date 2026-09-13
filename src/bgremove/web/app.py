@@ -12,6 +12,7 @@ written to disk.
 from __future__ import annotations
 
 import asyncio
+import gc
 import io
 import logging
 from contextlib import asynccontextmanager
@@ -25,9 +26,12 @@ from fastapi.staticfiles import StaticFiles
 from ..core import (
     DEFAULT_BACKGROUND,
     DEFAULT_MODEL,
+    ENABLED_MODELS,
+    MAX_CONCURRENCY,
     SUPPORTED_BACKGROUNDS,
-    SUPPORTED_MODELS,
     BackgroundRemover,
+    _env_int,
+    _malloc_trim,
     remove_background,
 )
 
@@ -52,9 +56,70 @@ def _configure_logging() -> None:
 _configure_logging()
 
 # Reject obviously-too-large uploads early (the model is the real cost, but this
-# protects against accidental huge files). 25 MB is generous for photos.
-MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+# protects against accidental huge files). 25 MB is generous for photos. On a
+# small host, lowering this shrinks the transient buffer every admitted request
+# holds -- note it bounds *bytes*, not decoded pixels, which is what
+# core.MAX_PIXELS is for.
+MAX_UPLOAD_MB = _env_int("BGREMOVE_MAX_UPLOAD_MB", 25)
+MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
 ALLOWED_CONTENT_TYPES = {"image/jpeg", "image/png", "image/webp", "image/bmp"}
+
+# How many requests may sit waiting for an inference slot before we start
+# shedding load. Starlette spools multipart bodies over 1 MB to disk, so a
+# queued request is cheap -- but each one that proceeds pulls its upload into
+# RAM and then allocates several full-resolution buffers. An unbounded queue is
+# just a slower way to run out of memory; past this depth callers get a 503 with
+# Retry-After instead of the whole service being OOM-killed.
+MAX_QUEUE = _env_int("BGREMOVE_MAX_QUEUE", 8)
+
+# Created lazily: on Python 3.9 these primitives bind to the event loop that is
+# current at construction time, which at import time is not the loop uvicorn
+# ends up running.
+_gate: asyncio.Semaphore | None = None
+_waiting_lock: asyncio.Lock | None = None
+_waiting = 0
+
+
+def _gates() -> tuple:
+    global _gate, _waiting_lock
+    if _gate is None:
+        _gate = asyncio.Semaphore(MAX_CONCURRENCY)
+        _waiting_lock = asyncio.Lock()
+    return _gate, _waiting_lock
+
+
+@asynccontextmanager
+async def _admit():
+    """Hold one of the MAX_CONCURRENCY inference slots, or 503 if the queue is full.
+
+    Admission is decided in the event loop, before the upload is pulled into
+    memory, so waiting requests cost a coroutine and a spooled temp file rather
+    than an in-RAM buffer plus a worker thread. Peak RSS -- the thing that
+    actually gets a machine OOM-killed -- is set by the number of simultaneous
+    segmentations, not by the request rate.
+    """
+    global _waiting
+    gate, lock = _gates()
+    async with lock:
+        if _waiting >= MAX_QUEUE:
+            logger.warning(
+                "Shedding request: %d already queued for %d slot(s).",
+                _waiting,
+                MAX_CONCURRENCY,
+            )
+            raise HTTPException(
+                status_code=503,
+                detail="Server is busy processing other images. Please retry shortly.",
+                headers={"Retry-After": "10"},
+            )
+        _waiting += 1
+    try:
+        async with gate:
+            yield
+    finally:
+        async with lock:
+            _waiting -= 1
+
 
 _STATIC_DIR = Path(__file__).parent / "static"
 
@@ -68,14 +133,54 @@ def _warm_default_model() -> None:
         logger.exception("Failed to warm up default model '%s'.", DEFAULT_MODEL)
 
 
+async def _reclaim() -> None:
+    """Return the transient heap of the last big operation to the kernel.
+
+    Deliberately awaited on the event-loop thread: glibc only fully trims the
+    arena of the thread that calls it, so doing this from the worker that ran
+    the model leaves most of the memory attached to the process. Measured on a
+    freshly warmed server, moving this call to the loop took idle RSS from
+    598 MB to 408 MB. It costs a few milliseconds against multi-second
+    inference, so the latency is not worth optimising away.
+    """
+    gc.collect()
+    _malloc_trim()
+
+
+async def _warm_then_reclaim() -> None:
+    await run_in_threadpool(_warm_default_model)
+    await _reclaim()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # anyio's default threadpool capacity is 40, i.e. up to 40 images could be
+    # segmented at once -- each holding several full-resolution buffers. The
+    # _admit() gate already bounds inference, so this is only a backstop against
+    # a crowd of worker threads (each with its own malloc arena).
+    #
+    # Keep real headroom above MAX_CONCURRENCY: Starlette runs StaticFiles reads
+    # in this same pool, so sizing it to the inference limit would make the UI
+    # queue behind a segmentation. Idle threads cost virtual stack, not RSS.
+    try:
+        import anyio.to_thread
+
+        anyio.to_thread.current_default_thread_limiter().total_tokens = (
+            MAX_CONCURRENCY + 8
+        )
+    except Exception:  # never let a tuning detail stop the server booting
+        logger.exception("Could not resize the worker threadpool; using the default.")
+
     # Warm the default model in the background so the first real request is fast,
     # without blocking startup (and without freezing the event loop).
+
     logger.info(
-        "Startup: scheduling background warm-up of default model %r.", DEFAULT_MODEL
+        "Startup: concurrency=%d, queue=%d, scheduling warm-up of model %r.",
+        MAX_CONCURRENCY,
+        MAX_QUEUE,
+        DEFAULT_MODEL,
     )
-    asyncio.create_task(run_in_threadpool(_warm_default_model))
+    asyncio.create_task(_warm_then_reclaim())
     yield
 
 
@@ -97,8 +202,20 @@ async def no_cache(request, call_next):
 
 
 @app.get("/api/health")
-def health() -> dict:
-    return {"status": "ok", "default_model": DEFAULT_MODEL}
+async def health() -> dict:
+    # async so the probe is answered on the event loop: a sync def would be
+    # dispatched to the worker threadpool and could queue behind inference,
+    # making a busy-but-healthy server look dead to a health check.
+    return {
+        "status": "ok",
+        "default_model": DEFAULT_MODEL,
+        # The UI prunes its model dropdown from this, so a restricted
+        # deployment never offers a model it would then reject.
+        "models": list(ENABLED_MODELS),
+        "max_concurrency": MAX_CONCURRENCY,
+        "max_upload_mb": MAX_UPLOAD_MB,
+        "queued": _waiting,
+    }
 
 
 @app.post("/api/remove")
@@ -118,9 +235,13 @@ async def remove_endpoint(
         alpha_matting,
         background,
     )
-    if model not in SUPPORTED_MODELS:
-        logger.warning("Rejecting request: unknown model %r.", model)
-        raise HTTPException(status_code=400, detail=f"Unknown model '{model}'.")
+    if model not in ENABLED_MODELS:
+        logger.warning("Rejecting request: model %r is not enabled.", model)
+        raise HTTPException(
+            status_code=400,
+            detail=f"Model '{model}' is not available. "
+            f"Enabled: {', '.join(ENABLED_MODELS)}.",
+        )
     if background not in SUPPORTED_BACKGROUNDS:
         logger.warning("Rejecting request: unknown background %r.", background)
         raise HTTPException(
@@ -134,31 +255,49 @@ async def remove_endpoint(
             f"Allowed: {', '.join(sorted(ALLOWED_CONTENT_TYPES))}.",
         )
 
-    logger.info("Reading upload body ...")
-    data = await file.read()
-    logger.info("Read %d bytes from upload.", len(data))
-    if not data:
-        logger.warning("Rejecting request: empty upload.")
-        raise HTTPException(status_code=400, detail="Empty upload.")
-    if len(data) > MAX_UPLOAD_BYTES:
-        logger.warning("Rejecting request: %d bytes exceeds limit.", len(data))
-        raise HTTPException(status_code=413, detail="Image too large (max 25 MB).")
+    # Everything from here on holds the upload in memory, so take an inference
+    # slot first and let surplus callers queue (or be shed) while their body is
+    # still spooled on disk.
+    async with _admit():
+        logger.info("Reading upload body ...")
+        data = await file.read()
+        logger.info("Read %d bytes from upload.", len(data))
+        if not data:
+            logger.warning("Rejecting request: empty upload.")
+            raise HTTPException(status_code=400, detail="Empty upload.")
+        if len(data) > MAX_UPLOAD_BYTES:
+            logger.warning("Rejecting request: %d bytes exceeds limit.", len(data))
+            raise HTTPException(
+                status_code=413,
+                detail=f"Image too large (max {MAX_UPLOAD_MB} MB).",
+            )
 
-    # The model download + inference is blocking and CPU-bound. Run it in a
-    # threadpool so a slow first-time model download never freezes the event
-    # loop (which would wedge the UI and every other request).
-    logger.info("Dispatching to model worker thread ...")
-    try:
-        result = await run_in_threadpool(
-            remove_background,
-            data,
-            model=model,
-            alpha_matting=alpha_matting,
-            background=background,
-        )
-    except Exception as exc:  # surface a clean error to the client
-        logger.exception("Processing failed for model %r.", model)
-        raise HTTPException(status_code=422, detail=f"Could not process image: {exc}")
+        # The model download + inference is blocking and CPU-bound. Run it in a
+        # threadpool so a slow first-time model download never freezes the event
+        # loop (which would wedge the UI and every other request).
+        logger.info("Dispatching to model worker thread ...")
+        try:
+            result = await run_in_threadpool(
+                remove_background,
+                data,
+                model=model,
+                alpha_matting=alpha_matting,
+                background=background,
+            )
+        except HTTPException:
+            raise
+        except Exception as exc:  # surface a clean error to the client
+            logger.exception("Processing failed for model %r.", model)
+            raise HTTPException(
+                status_code=422, detail=f"Could not process image: {exc}"
+            )
+        finally:
+            del data
+
+    # Slot released: give the image buffers back to the kernel before the next
+    # request claims it, so RSS tracks the current working set instead of the
+    # high-water mark of the busiest moment the server has ever seen.
+    await _reclaim()
 
     logger.info("Returning %d-byte PNG to client.", len(result))
     return StreamingResponse(

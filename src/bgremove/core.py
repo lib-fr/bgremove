@@ -33,6 +33,34 @@ os.environ.setdefault(
 
 logger = logging.getLogger("bgremove.core")
 
+
+def _env_int(name: str, default: int, minimum: int = 1) -> int:
+    """Read a positive int from the environment, falling back on bad values."""
+    try:
+        return max(minimum, int(os.environ[name]))
+    except (KeyError, ValueError):
+        return default
+
+
+# How many images may be segmented at the same time, process-wide.
+#
+# Inference is CPU-bound and allocates several full-resolution buffers per image
+# (the mask is upscaled to the source size, then composited), so running many at
+# once multiplies peak RSS without improving throughput. The web app dispatches
+# to a threadpool whose default capacity is 40 -- left unbounded, a handful of
+# simultaneous users is enough to OOM the machine. Serialise by default.
+MAX_CONCURRENCY = _env_int("BGREMOVE_MAX_CONCURRENCY", 1)
+_inference_slots = threading.BoundedSemaphore(MAX_CONCURRENCY)
+
+# Upper bound on the pixels we will segment. The upload limit is expressed in
+# bytes, but memory cost scales with *decoded* pixels: a 25 MB JPEG can hold
+# 100+ megapixels, i.e. ~400 MB per RGBA copy. Anything larger than this is
+# downscaled before processing (the subject stays identical -- the model itself
+# only ever sees a 320x320 resize). Measured: a 12 MP image peaks around 1.2 GB
+# RSS and a 24 MP one around 1.7 GB, so 16 MP keeps the peak bounded while still
+# covering phone photos (typically 12 MP) at full resolution.
+MAX_PIXELS = _env_int("BGREMOVE_MAX_PIXELS", 16_000_000, minimum=1_000_000)
+
 _native_libs_ready = False
 
 
@@ -84,7 +112,7 @@ def _ensure_native_libs() -> None:
 #   - "isnet-general-use"  : sharper edges on many subjects
 #   - "u2net_human_seg"    : tuned for people
 #   - "silueta"            : small download, decent quality
-DEFAULT_MODEL = "u2net"
+_FALLBACK_MODEL = "u2net"
 
 SUPPORTED_MODELS = (
     "u2net",
@@ -93,6 +121,43 @@ SUPPORTED_MODELS = (
     "isnet-general-use",
     "silueta",
 )
+
+
+def _env_models(name: str, default: tuple) -> tuple:
+    """Read a comma-separated allowlist of model names from the environment."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    chosen = tuple(m.strip() for m in raw.split(",") if m.strip() in default)
+    if not chosen:
+        logger.warning(
+            "%s=%r names no known model; falling back to all of %s.",
+            name,
+            raw,
+            ", ".join(default),
+        )
+        return default
+    return chosen
+
+
+# Models this deployment will actually serve. Only one session is resident at a
+# time, so the *heaviest* reachable model sets the memory floor: leaving all of
+# them enabled on a small host means any visitor can swap a 4.5 MB u2netp for a
+# 178 MB isnet and blow the budget the rest of the configuration assumes.
+# Narrowing this list is what makes a memory ceiling enforceable.
+ENABLED_MODELS = _env_models("BGREMOVE_MODELS", SUPPORTED_MODELS)
+
+# Keep the default reachable: pinning BGREMOVE_MODELS without also pinning the
+# default would otherwise leave the server warming a model it then refuses.
+DEFAULT_MODEL = os.environ.get("BGREMOVE_DEFAULT_MODEL", _FALLBACK_MODEL)
+if DEFAULT_MODEL not in ENABLED_MODELS:
+    if DEFAULT_MODEL != _FALLBACK_MODEL:
+        logger.warning(
+            "BGREMOVE_DEFAULT_MODEL=%r is not in the enabled set; using %r.",
+            DEFAULT_MODEL,
+            ENABLED_MODELS[0],
+        )
+    DEFAULT_MODEL = ENABLED_MODELS[0]
 
 # Background fill options. "transparent" keeps the alpha channel (RGBA output);
 # the others composite the cutout onto a solid color (opaque RGB output).
@@ -165,6 +230,62 @@ def _session(model: str):
         return session
 
 
+def _malloc_trim() -> None:
+    """Ask glibc to return free heap pages to the OS.
+
+    onnxruntime's arena allocator and glibc's malloc both grow to the peak
+    working set and keep it: without this, RSS after a burst of large uploads
+    stays at the high-water mark forever, which reads as "the process is using a
+    third of the machine while idle". Best-effort -- a no-op off glibc.
+    """
+    if sys.platform != "linux":
+        return
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        pass
+
+
+def _cap_pixels(image_bytes: bytes) -> bytes:
+    """Downscale ``image_bytes`` if it decodes to more than :data:`MAX_PIXELS`.
+
+    Reads only the header to get the dimensions, so the common (in-budget) case
+    pays nothing and the original bytes are passed through untouched.
+    """
+    import io
+
+    from PIL import Image
+
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as probe:
+            width, height = probe.size
+    except Exception:  # let rembg/Pillow report the real decoding error
+        return image_bytes
+
+    pixels = width * height
+    if pixels <= MAX_PIXELS:
+        return image_bytes
+
+    scale = (MAX_PIXELS / pixels) ** 0.5
+    target = (max(1, int(width * scale)), max(1, int(height * scale)))
+    logger.warning(
+        "Input is %dx%d (%.1f MP), above the %.1f MP budget — downscaling to %dx%d.",
+        width,
+        height,
+        pixels / 1e6,
+        MAX_PIXELS / 1e6,
+        target[0],
+        target[1],
+    )
+    with Image.open(io.BytesIO(image_bytes)) as img:
+        img.draft("RGB", target)  # let JPEG decode at reduced scale, cheaply
+        resized = img.convert("RGB").resize(target, Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    resized.save(buf, format="PNG")
+    resized.close()
+    return buf.getvalue()
+
+
 def _composite_onto(png_bytes: bytes, color: tuple) -> bytes:
     """Composite an RGBA PNG over a solid ``color`` and return opaque PNG bytes."""
     import io
@@ -209,13 +330,33 @@ def remove_background(
     from rembg import remove
 
     session = _session(model)
-    logger.info("Running inference with model %r ...", model)
-    started = time.monotonic()
-    result = remove(image_bytes, session=session, alpha_matting=alpha_matting)
 
-    color = _BACKGROUND_RGB.get(background)
-    if color is not None:
-        result = _composite_onto(result, color)
+    # Only MAX_CONCURRENCY images are in flight at once; the rest wait here.
+    # Peak memory is what gets a machine OOM-killed, and it is proportional to
+    # the number of simultaneous segmentations, not to the request rate.
+    #
+    # The downscale is inside the gate too: decoding an oversized image is
+    # itself a large allocation, so doing it before taking a slot would let any
+    # number of them run at once and defeat the limit.
+    waiting = time.monotonic()
+    with _inference_slots:
+        queued_for = time.monotonic() - waiting
+        if queued_for > 0.1:
+            logger.info("Waited %.1fs for an inference slot.", queued_for)
+        logger.info("Running inference with model %r ...", model)
+        started = time.monotonic()
+        try:
+            image_bytes = _cap_pixels(image_bytes)
+            result = remove(image_bytes, session=session, alpha_matting=alpha_matting)
+
+            color = _BACKGROUND_RGB.get(background)
+            if color is not None:
+                result = _composite_onto(result, color)
+        finally:
+            # Drop the per-image buffers before the next request claims the slot,
+            # and hand the pages back to the kernel instead of hoarding them.
+            gc.collect()
+            _malloc_trim()
 
     logger.info(
         "remove_background: produced %d bytes in %.1fs.",
@@ -249,3 +390,13 @@ class BackgroundRemover:
     def warm_up(self) -> None:
         """Eagerly build the model session (download + load) ahead of time."""
         _session(self.model)
+        # Loading a ~170 MB ONNX model churns through a lot of transient heap,
+        # and a warmed process then sits on it indefinitely. Reclaiming it here
+        # takes idle RSS from ~582 MB down to ~384 MB (measured, u2net).
+        #
+        # Caveat: glibc only fully trims the *calling* thread's arena, so this
+        # reclaims properly on the main thread (the CLI) but barely moves the
+        # needle when warm-up runs on a worker thread. The web app therefore
+        # repeats the trim from its event loop -- see web.app.lifespan.
+        gc.collect()
+        _malloc_trim()
