@@ -571,3 +571,24 @@ window.addEventListener("paste", (e) => {
     .filter(Boolean);
   if (imgs.length) handleFiles(imgs);
 });
+
+// A deployment can restrict which models it serves (BGREMOVE_MODELS) to hold a
+// memory budget: only one model session is resident at a time, so the heaviest
+// reachable model sets the floor. Prune the dropdown to what the server will
+// actually accept, rather than offering a choice that returns 400.
+(async () => {
+  try {
+    const resp = await fetch("/api/health");
+    if (!resp.ok) return;
+    const { models, default_model: defaultModel } = await resp.json();
+    if (!Array.isArray(models) || !models.length) return;
+
+    const allowed = new Set(models);
+    for (const opt of [...modelSelect.options]) {
+      if (!allowed.has(opt.value)) opt.remove();
+    }
+    if (defaultModel && allowed.has(defaultModel)) modelSelect.value = defaultModel;
+  } catch {
+    // Offline or an old server: leave the full list rather than empty it.
+  }
+})();

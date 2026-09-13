@@ -99,9 +99,99 @@ The service runs as a hardened `DynamicUser`, caches models under
 `/var/lib/bgremove/models` (`U2NET_HOME`), and pulls the model on first request (needs
 network). Host/port are passed via `BGREMOVE_HOST` / `BGREMOVE_PORT`.
 
+#### Memory
+
+bgremove is resident-heavy by design: it keeps one model session loaded so requests
+don't pay the load cost. A warmed, idle server sits at **~405 MB RSS** (model weights +
+onnxruntime + numpy/scipy/scikit-image). That baseline is expected, not a leak — but it
+used to be ~600 MB, because loading a 170 MB ONNX model leaves a lot of transient heap
+that glibc never hands back on its own. The service now trims it explicitly after
+warm-up and after each request.
+
+What used to get machines OOM-killed was *concurrency*. Each image being segmented
+allocates several full-resolution buffers on top of that baseline (~600 MB for a 24 MP
+photo), and the web app dispatched to a threadpool 40 slots wide — so a handful of
+simultaneous users could ask for tens of gigabytes at once. The module now bounds this:
+
+| Option | Default | What it does |
+| ------ | ------- | ------------ |
+| `maxConcurrency` | `1` | Images segmented at the same time. Peak memory scales with this, and inference is CPU-bound, so raising it costs RAM without buying throughput on a small host. |
+| `maxQueue` | `8` | Requests that may wait for a slot before the service sheds load with `503` + `Retry-After`. |
+| `models` | all | Models this deployment serves. Only one session is resident, so the **heaviest reachable** model sets the floor — and the UI lets any visitor pick one. Narrowing this is what makes a memory ceiling enforceable. |
+| `defaultModel` | `u2net` | Model warmed at startup. Falls back to the first `models` entry if excluded. |
+| `maxUploadMB` | `25` | Upload limit, also applied as nginx's `client_max_body_size` so the two can't disagree. |
+| `maxPixels` | `16000000` | Images above 16 MP are downscaled before segmentation. The byte-based upload limit doesn't bound memory — a 25 MB JPEG can hold 100+ MP. |
+| `threads` | `null` | `OMP_NUM_THREADS` for onnxruntime. Unset, it spawns one thread per core, each with its own malloc arena. |
+| `memoryHigh` | `"70%"` | Soft cgroup limit: the kernel throttles and reclaims above it. Size or % of RAM. |
+| `memoryMax` | `"85%"` | Hard cgroup cap. Past it the kernel kills **this unit** (which restarts) instead of letting the host's global OOM killer take out unrelated services. |
+| `memorySwapMax` | `null` | Swap allowance. Bound it on a swap-backed host: swap absorbs spikes, but a request genuinely running from swap takes minutes and drags the box down. |
+
+Measured on the packaged build: **405 MB idle** after warm-up (flat over minutes),
+~1.2 GB peak while segmenting a 12 MP photo, and RSS plateaus around 1.2 GB across 24
+requests at 6-way concurrency — it does not keep climbing. Raise `memoryMax` if you
+raise `maxConcurrency`; set either limit to `null` to disable it. The same knobs work
+outside NixOS as the `BGREMOVE_MAX_CONCURRENCY`, `BGREMOVE_MAX_QUEUE` and
+`BGREMOVE_MAX_PIXELS` environment variables.
+
+#### Model weights vs. memory
+
+Only one model session is resident at a time, so the model you allow decides the floor.
+Measured idle RSS and peak while segmenting one photo (`maxConcurrency = 1`). Idle here
+is taken right after warm-up; the running web service trims further still, which is why
+`u2net` settles at ~405 MB in the figure quoted above:
+
+| Model | Weights | Idle | Peak @ 6 MP | Peak @ 12 MP |
+| ----- | ------- | ---- | ----------- | ------------ |
+| `u2netp` | 4.5 MB | 226 MB | 833 MB | 1118 MB |
+| `silueta` | 44 MB | 267 MB | 899 MB | 1185 MB |
+| `u2net` (default) | 176 MB | 583 MB | 1190 MB | 1484 MB |
+
+#### Recipe: a 2 GB VPS
+
+`u2net` at full resolution peaks near 1.5 GB, which does not fit alongside the OS and
+nginx on a 2 GB host — that is the configuration that gets OOM-killed. Verified under a
+1.6 GB cgroup with `MemorySwapMax=512M`, six concurrent uploads per round, three rounds:
+
+| Config | 12 MP uploads | 24 MP uploads |
+| ------ | ------------- | ------------- |
+| Defaults before this change (`u2net`, unbounded) | — | **OOM-killed on round 1**, 1.5 GB + all 512 MB swap |
+| The recipe below | 922 MB peak, no OOM | 1059 MB peak, no OOM |
+
+In both surviving cases every request either succeeded or was shed with `503`; the 24 MP
+uploads were downscaled to 12 MP first.
+
+```nix
+services.bgremove = {
+  enable = true;
+
+  # The heaviest allowed model sets the floor, and the UI lets anyone pick one.
+  models = [ "silueta" "u2netp" ];
+  defaultModel = "silueta";
+
+  maxConcurrency = 1;      # peak memory scales with this, throughput does not
+  maxPixels = 12000000;    # 12 MP covers phone photos; bigger is downscaled
+  maxQueue = 4;
+  maxUploadMB = 15;
+  threads = 2;             # match the vCPU count
+
+  memoryHigh = "1400M";    # reclaim before the cliff
+  memoryMax = "1600M";     # hard cap: kills bgremove, never nginx
+  memorySwapMax = "512M";  # absorb spikes without thrashing 4 GB of swap
+};
+```
+
+If image quality matters more than the last 200 MB, `models = [ "u2net" ]` with
+`maxPixels = 6000000` also fits (1190 MB peak) — it trades resolution for model quality.
+Going the other way, dropping to `u2netp` alone frees roughly another 40 MB of floor.
+
+Budget for throughput, not just memory: `maxConcurrency = 1` means images are processed
+one at a time (~20 s for a 24 MP upload on a modern core, slower on a small VPS), and
+bursts past `maxQueue` are turned away rather than queued. That is the deliberate trade —
+a `503` a user can retry beats an OOM kill that takes the site down for everyone.
+
 With `nginx.enable`, the module configures `services.nginx` with a virtualHost for
-`nginx.fqdn` proxying to the service (raising `client_max_body_size` to 25 MB to match the
-upload limit) and opens ports 80/443. `enableACME` provisions a Let's Encrypt certificate
+`nginx.fqdn` proxying to the service (setting `client_max_body_size` from
+`maxUploadMB`, so the proxy and the app can't disagree) and opens ports 80/443. `enableACME` provisions a Let's Encrypt certificate
 and forces HTTPS (you must accept the ACME terms, e.g. `security.acme.acceptTerms = true`).
 
 ### GPU (NVIDIA + CUDA) on NixOS
@@ -198,8 +288,15 @@ curl -F "file=@photo.jpg" -F "model=u2net" \
   http://127.0.0.1:8000/api/remove --output cutout.png
 ```
 
-For a production deployment, run it under a process manager / multiple workers, e.g.
-`uvicorn bgremove.web.app:app --host 0.0.0.0 --port 8000 --workers 2`.
+For a production deployment, run it under a process manager behind a reverse proxy —
+the [NixOS service](#nixos-service) does this for you.
+
+> **Don't reach for `--workers N` to get throughput.** Each uvicorn worker is a separate
+> process with its own ~400 MB model session (and its own multi-hundred-MB peak while
+> segmenting), so `--workers 2` doubles the memory floor before serving anything — on a
+> small host, the fastest route to an OOM kill. The service already bounds in-process
+> concurrency (`BGREMOVE_MAX_CONCURRENCY`, default 1) and sheds surplus load with `503` +
+> `Retry-After`; add workers only once you have measured headroom for another full copy.
 
 ---
 
