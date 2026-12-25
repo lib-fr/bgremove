@@ -61,6 +61,15 @@ _inference_slots = threading.BoundedSemaphore(MAX_CONCURRENCY)
 # covering phone photos (typically 12 MP) at full resolution.
 MAX_PIXELS = _env_int("BGREMOVE_MAX_PIXELS", 16_000_000, minimum=1_000_000)
 
+# The same bound with alpha matting, which solves a linear system over every
+# pixel and needs far more memory. Measured on the whole process: 2.4 GB at
+# 3 MP, 3.4 GB at 6 MP, more than 6 GB at 12 MP. Never above MAX_PIXELS; lower
+# it wherever memory is limited, or one matted phone photo kills the server.
+MATTING_MAX_PIXELS = min(
+    MAX_PIXELS,
+    _env_int("BGREMOVE_MATTING_MAX_PIXELS", MAX_PIXELS, minimum=1_000_000),
+)
+
 _native_libs_ready = False
 
 
@@ -246,8 +255,8 @@ def _malloc_trim() -> None:
         pass
 
 
-def _cap_pixels(image_bytes: bytes) -> bytes:
-    """Downscale ``image_bytes`` if it decodes to more than :data:`MAX_PIXELS`.
+def _cap_pixels(image_bytes: bytes, max_pixels: int) -> bytes:
+    """Downscale ``image_bytes`` if it decodes to more than ``max_pixels``.
 
     Reads only the header to get the dimensions, so the common (in-budget) case
     pays nothing and the original bytes are passed through untouched.
@@ -263,17 +272,17 @@ def _cap_pixels(image_bytes: bytes) -> bytes:
         return image_bytes
 
     pixels = width * height
-    if pixels <= MAX_PIXELS:
+    if pixels <= max_pixels:
         return image_bytes
 
-    scale = (MAX_PIXELS / pixels) ** 0.5
+    scale = (max_pixels / pixels) ** 0.5
     target = (max(1, int(width * scale)), max(1, int(height * scale)))
     logger.warning(
         "Input is %dx%d (%.1f MP), above the %.1f MP budget — downscaling to %dx%d.",
         width,
         height,
         pixels / 1e6,
-        MAX_PIXELS / 1e6,
+        max_pixels / 1e6,
         target[0],
         target[1],
     )
@@ -346,7 +355,9 @@ def remove_background(
         logger.info("Running inference with model %r ...", model)
         started = time.monotonic()
         try:
-            image_bytes = _cap_pixels(image_bytes)
+            image_bytes = _cap_pixels(
+                image_bytes, MATTING_MAX_PIXELS if alpha_matting else MAX_PIXELS
+            )
             result = remove(image_bytes, session=session, alpha_matting=alpha_matting)
 
             color = _BACKGROUND_RGB.get(background)

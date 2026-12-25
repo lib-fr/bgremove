@@ -17,8 +17,9 @@ import io
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Optional
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -202,7 +203,7 @@ async def no_cache(request, call_next):
 
 
 @app.get("/api/health")
-async def health() -> dict:
+async def health(x_cabanon_locale: Optional[str] = Header(None)) -> dict:
     # async so the probe is answered on the event loop: a sync def would be
     # dispatched to the worker threadpool and could queue behind inference,
     # making a busy-but-healthy server look dead to a health check.
@@ -215,6 +216,8 @@ async def health() -> dict:
         "max_concurrency": MAX_CONCURRENCY,
         "max_upload_mb": MAX_UPLOAD_MB,
         "queued": _waiting,
+        # The person's language in Cabanon, when it runs as an app there.
+        "locale": x_cabanon_locale,
     }
 
 

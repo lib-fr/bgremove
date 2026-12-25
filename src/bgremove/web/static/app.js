@@ -131,6 +131,20 @@ function applyI18n() {
   });
 }
 
+// In Cabanon, follow the person's language there, unless they chose one here.
+function useHostLang(l) {
+  let saved = null;
+  try {
+    saved = localStorage.getItem(LANG_KEY);
+  } catch (_) {
+    /* localStorage may be unavailable */
+  }
+  if (saved || !l || !TRANSLATIONS[l]) return;
+  lang = l;
+  langSelect.value = l;
+  applyI18n();
+}
+
 function setLang(l) {
   lang = TRANSLATIONS[l] ? l : "en";
   try {
@@ -580,7 +594,8 @@ window.addEventListener("paste", (e) => {
   try {
     const resp = await fetch("/api/health");
     if (!resp.ok) return;
-    const { models, default_model: defaultModel } = await resp.json();
+    const { models, default_model: defaultModel, locale } = await resp.json();
+    useHostLang(locale);
     if (!Array.isArray(models) || !models.length) return;
 
     const allowed = new Set(models);

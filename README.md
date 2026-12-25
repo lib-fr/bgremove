@@ -131,7 +131,9 @@ Measured on the packaged build: **405 MB idle** after warm-up (flat over minutes
 requests at 6-way concurrency — it does not keep climbing. Raise `memoryMax` if you
 raise `maxConcurrency`; set either limit to `null` to disable it. The same knobs work
 outside NixOS as the `BGREMOVE_MAX_CONCURRENCY`, `BGREMOVE_MAX_QUEUE` and
-`BGREMOVE_MAX_PIXELS` environment variables.
+`BGREMOVE_MAX_PIXELS` environment variables. Alpha matting needs far more memory per
+pixel (over 6 GB for a 12 MP photo): give it a limit of its own with
+`BGREMOVE_MATTING_MAX_PIXELS`.
 
 #### Model weights vs. memory
 
@@ -332,6 +334,7 @@ src/bgremove/
   web/app.py         # FastAPI app + static UI
   web/static/        # drag-and-drop frontend (no build step)
 tests/               # core + web tests
+cabanon/             # package to run it as a Cabanon app
 DESIGN.md            # architecture & decisions
 ```
 

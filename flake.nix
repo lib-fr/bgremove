@@ -80,12 +80,58 @@
             ];
           };
         };
+
+        # The Cabanon app's image (cabanon/): the same server, with its models
+        # inside, since the app runs read-only and without the network.
+        rembgModel = name: hash: {
+          name = "${name}.onnx";
+          path = pkgs.fetchurl {
+            url = "https://github.com/danielgatis/rembg/releases/download/v0.0.0/${name}.onnx";
+            inherit hash;
+          };
+        };
+        cabanonModels = pkgs.linkFarm "bgremove-models" [
+          (rembgModel "u2net" "sha256-jRDS87t1rjttUnx3lE/F59zZSymAnUenOaenKKkStJE=")
+          (rembgModel "isnet-general-use" "sha256-YJIOmcRUZPK6V77irQjJGaUrv4UnOelpR/u0NYwNlko=")
+          (rembgModel "u2net_human_seg" "sha256-AetqKaXE2O2zC1atrZuzoqBTUzjkgHJKIT4Kz9LRxzw=")
+        ];
+        cabanonContainer = n2c.buildImage {
+          name = "localhost/cabanon-bgremove";
+          tag = bgremove.version;
+          # The models apart, so a new version of the app does not copy them again.
+          layers = [ (n2c.buildLayer { deps = [ cabanonModels ]; }) ];
+          config = {
+            Cmd = [ "${bgremove}/bin/bgremove-web" ];
+            ExposedPorts = { "8000/tcp" = { }; };
+            User = "65532:65532";
+            Env = [
+              "BGREMOVE_HOST=0.0.0.0"
+              "BGREMOVE_PORT=8000"
+              "BGREMOVE_MODELS=u2net,isnet-general-use,u2net_human_seg"
+              "BGREMOVE_MAX_CONCURRENCY=1"
+              # Leaves room in the 3 GB the manifest gives; 12 MP needs over 6.
+              "BGREMOVE_MATTING_MAX_PIXELS=2000000"
+              "OMP_NUM_THREADS=2"
+              "U2NET_HOME=${cabanonModels}"
+              "HOME=/tmp"
+              "NUMBA_CACHE_DIR=/tmp/numba-cache"
+            ];
+          };
+        };
+        # As one file, for `cabanon-podman load -i`.
+        cabanonImage = pkgs.runCommand "cabanon-bgremove-${bgremove.version}.tar" { } ''
+          ${nix2container.packages.${system}.skopeo-nix2container}/bin/skopeo \
+            --insecure-policy --tmpdir "$TMPDIR" copy \
+            nix:${cabanonContainer} \
+            docker-archive:$out:localhost/cabanon-bgremove:${bgremove.version}
+        '';
       in
       {
         # Packaged app (no pip / no LD_LIBRARY_PATH needed): nix build
         packages.default = bgremove;
         packages.bgremove = bgremove;
         packages.container = container;
+        packages.cabanon-image = cabanonImage;
 
         # nix run            -> the web server
         # nix run .#bgremove -> the CLI

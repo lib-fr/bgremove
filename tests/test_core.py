@@ -58,7 +58,7 @@ def test_large_images_are_downscaled_before_processing(monkeypatch):
     buf = io.BytesIO()
     Image.new("RGB", (3000, 2000)).save(buf, format="PNG")  # 6 MP, 6x the cap
 
-    capped = Image.open(io.BytesIO(core._cap_pixels(buf.getvalue())))
+    capped = Image.open(io.BytesIO(core._cap_pixels(buf.getvalue(), core.MAX_PIXELS)))
     width, height = capped.size
     assert width * height <= 1_000_000
     # Aspect ratio is preserved, so the subject is not distorted.
@@ -73,7 +73,7 @@ def test_small_images_pass_through_untouched():
     Image.new("RGB", (640, 480)).save(buf, format="PNG")
     original = buf.getvalue()
 
-    assert core._cap_pixels(original) is original
+    assert core._cap_pixels(original, core.MAX_PIXELS) is original
 
 
 def test_inference_is_serialised(sample_image_bytes, monkeypatch):
@@ -124,3 +124,27 @@ def test_inference_is_serialised(sample_image_bytes, monkeypatch):
         f"{peak} segmentations ran at once, limit is {core.MAX_CONCURRENCY}"
     )
     assert peak >= 1, "the stub never ran"
+
+
+def test_alpha_matting_has_its_own_size_limit(sample_image_bytes, monkeypatch):
+    """Matting needs far more memory per pixel, so its pictures are smaller."""
+    import io
+
+    import rembg
+    from PIL import Image
+
+    from bgremove import core
+
+    seen = []
+
+    def record_size(image_bytes, **kwargs):
+        seen.append(Image.open(io.BytesIO(image_bytes)).size)
+        return image_bytes
+
+    monkeypatch.setattr(rembg, "remove", record_size)
+    monkeypatch.setattr(core, "_session", lambda model: None)
+    monkeypatch.setattr(core, "MATTING_MAX_PIXELS", 48 * 48)
+
+    core.remove_background(sample_image_bytes)
+    core.remove_background(sample_image_bytes, alpha_matting=True)
+    assert seen == [(96, 96), (48, 48)]

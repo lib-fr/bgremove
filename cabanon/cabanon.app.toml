@@ -1,0 +1,37 @@
+manifest_version = 2
+
+[app]
+id = "bgremove"
+name = "Background Remover"
+version = "1.2.0"
+icon = "icon.svg"
+homepage = "https://github.com/lib-fr/bgremove"
+description = "Remove the background from pictures, on this server: nothing is kept, and nothing leaves it."
+
+# bgremove's own web page, unmodified, on an origin of its own.
+[frontend]
+mode = "proxied"
+entry_path = "/"
+
+[backend]
+runtime = "container"
+
+[backend.container]
+# Built with Nix and loaded on the server, never pulled:
+# `nix build .#cabanon-image` (see README.md). The models are inside, so
+# the app needs neither a volume nor the network.
+image = "localhost/cabanon-bgremove:1.2.0"
+port = 8000
+health_path = "/api/health"
+user = "65532:65532"
+
+# One picture at a time (BGREMOVE_MAX_CONCURRENCY); more wait their turn.
+[backend.resources]
+memory = "3Gi"
+cpu = "2"
+
+[permissions]
+required = ["identity:read"]
+
+[configuration]
+schema = "config.schema.json"

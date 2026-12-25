@@ -4,6 +4,7 @@
 #   - pyproject.toml          (version = "...")
 #   - package.nix             (version = "...";)
 #   - src/bgremove/__init__.py (__version__ = "...")
+#   - cabanon/cabanon.app.toml (version = "..." and the image's tag)
 #
 # The container image and the Nix package take their version from package.nix /
 # pyproject, so bumping here propagates to `nix build`/`nix build .#container`.
@@ -19,12 +20,15 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 pyproject="$root/pyproject.toml"
 init="$root/src/bgremove/__init__.py"
 pkgnix="$root/package.nix"
+cabanon="$root/cabanon/cabanon.app.toml"
 
 err() { echo "error: $*" >&2; exit 1; }
 
 cur_pyproject="$(sed -nE 's/^version = "(.*)"/\1/p' "$pyproject" | head -n1)"
 cur_init="$(sed -nE 's/^__version__ = "(.*)"/\1/p' "$init" | head -n1)"
 cur_nix="$(sed -nE 's/.*version = "([0-9][^"]*)";.*/\1/p' "$pkgnix" | head -n1)"
+cur_cabanon="$(sed -nE 's/^version = "(.*)"/\1/p' "$cabanon" | head -n1)"
+cur_image="$(sed -nE 's/^image = ".*:(.*)"/\1/p' "$cabanon" | head -n1)"
 
 [ -n "$cur_pyproject" ] || err "could not read version from $pyproject"
 
@@ -33,7 +37,9 @@ if [ $# -eq 0 ]; then
   echo "pyproject.toml : $cur_pyproject"
   echo "package.nix    : $cur_nix"
   echo "__init__.py    : $cur_init"
-  if [ "$cur_pyproject" = "$cur_nix" ] && [ "$cur_pyproject" = "$cur_init" ]; then
+  echo "cabanon        : $cur_cabanon (image $cur_image)"
+  if [ "$cur_pyproject" = "$cur_nix" ] && [ "$cur_pyproject" = "$cur_init" ] \
+    && [ "$cur_pyproject" = "$cur_cabanon" ] && [ "$cur_pyproject" = "$cur_image" ]; then
     echo "OK: versions are consistent."
   else
     err "versions are INCONSISTENT (run with a version to fix)."
@@ -66,11 +72,13 @@ echo "Bumping version: $current -> $new"
 sed -i -E "s/^version = \".*\"/version = \"$new\"/" "$pyproject"
 sed -i -E "s/^__version__ = \".*\"/__version__ = \"$new\"/" "$init"
 sed -i -E "s/(version = \")[0-9][^\"]*(\";)/\1$new\2/" "$pkgnix"
+sed -i -E -e "s/^version = \".*\"/version = \"$new\"/" -e "s/^(image = \".*:).*\"/\1$new\"/" "$cabanon"
 
 echo "Updated:"
 grep -nE '^version = "' "$pyproject" | sed 's/^/  pyproject.toml:/'
 grep -nE '__version__ = "' "$init" | sed 's/^/  __init__.py:/'
 grep -nE 'version = "[0-9]' "$pkgnix" | sed 's/^/  package.nix:/'
+grep -nE '^(version|image) = "' "$cabanon" | sed 's/^/  cabanon.app.toml:/'
 echo
 echo "Next: review the diff, then commit, e.g."
 echo "  git commit -am \"Release v$new\" && git tag v$new"

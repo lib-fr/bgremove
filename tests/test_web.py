@@ -19,6 +19,12 @@ def test_health():
     assert resp.json()["status"] == "ok"
 
 
+def test_health_tells_the_cabanon_language():
+    resp = client.get("/api/health", headers={"x-cabanon-locale": "fr"})
+    assert resp.json()["locale"] == "fr"
+    assert client.get("/api/health").json()["locale"] is None
+
+
 def test_index_served():
     resp = client.get("/")
     assert resp.status_code == 200
