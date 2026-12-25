@@ -64,7 +64,7 @@
         # network + CA certs, both provided).
         n2c = nix2container.packages.${system}.nix2container;
         container = n2c.buildImage {
-          name = "ghcr.io/rustyshare/bgremove";
+          name = "ghcr.io/lib-fr/bgremove";
           tag = "latest";
           config = {
             Cmd = [ "${bgremove}/bin/bgremove-web" ];

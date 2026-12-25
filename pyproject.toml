@@ -35,7 +35,7 @@ bgremove = "bgremove.cli:app"
 bgremove-web = "bgremove.web.app:main"
 
 [project.urls]
-Homepage = "https://github.com/RustyShare/bgremove"
+Homepage = "https://github.com/lib-fr/bgremove"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/bgremove"]

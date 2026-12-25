@@ -61,10 +61,10 @@ that runs the web server on `0.0.0.0:8000`:
 
 ```bash
 nix run .#container.copyToDockerDaemon   # load into the local Docker daemon
-docker run --rm -p 8000:8000 ghcr.io/rustyshare/bgremove:latest
+docker run --rm -p 8000:8000 ghcr.io/lib-fr/bgremove:latest
 ```
 
-CI publishes it to `ghcr.io/rustyshare/bgremove` (tags `latest` and the commit SHA). The
+CI publishes it to `ghcr.io/lib-fr/bgremove` (tags `latest` and the commit SHA). The
 model downloads to `/models` on first request, so the container needs network access then
 (CA certs are baked in); mount a volume at `/models` to cache it across runs.
 
@@ -75,7 +75,7 @@ flake-based system config:
 
 ```nix
 {
-  inputs.bgremove.url = "github:RustyShare/bgremove";
+  inputs.bgremove.url = "github:lib-fr/bgremove";
 
   # in your nixosSystem modules:
   imports = [ inputs.bgremove.nixosModules.default ];
@@ -371,7 +371,7 @@ git push --follow-tags
 ```
 
 Pushing to `main` (or a `v*` tag) runs CI, which builds the Python package (sdist + wheel)
-and publishes the container to `ghcr.io/rustyshare/bgremove` (tags `latest` and the commit
+and publishes the container to `ghcr.io/lib-fr/bgremove` (tags `latest` and the commit
 SHA).
 
 ## License

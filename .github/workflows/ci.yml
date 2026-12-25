@@ -66,4 +66,4 @@ jobs:
           touch "$HOME/.config/containers/registries.conf"
           nix run .#container.copyToRegistry
           nix run .#container.copyTo -- \
-            docker://ghcr.io/rustyshare/bgremove:${{ github.sha }}
+            docker://ghcr.io/lib-fr/bgremove:${{ github.sha }}
