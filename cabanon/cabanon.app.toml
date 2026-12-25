@@ -3,7 +3,7 @@ manifest_version = 2
 [app]
 id = "bgremove"
 name = "Background Remover"
-version = "1.3.0"
+version = "1.3.1"
 icon = "icon.svg"
 homepage = "https://github.com/lib-fr/bgremove"
 description = "Remove the background from pictures, on this server: nothing is kept, and nothing leaves it."
@@ -13,6 +13,8 @@ description = "Remove the background from pictures, on this server: nothing is k
 [frontend]
 mode = "proxied"
 entry_path = "/"
+# Where the app's address leads people who are not signed in.
+public_path = "/public/"
 
 [backend]
 runtime = "container"
@@ -21,7 +23,7 @@ runtime = "container"
 # Built with Nix and loaded on the server, never pulled:
 # `nix build .#cabanon-image` (see README.md). The models are inside, so
 # the app needs no network; the volume holds the quota's counts only.
-image = "localhost/cabanon-bgremove:1.3.0"
+image = "localhost/cabanon-bgremove:1.3.1"
 port = 8000
 health_path = "/api/health"
 user = "65532:65532"

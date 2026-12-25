@@ -10,7 +10,8 @@ starts, signs people in to, and shows in its shell
 - **Language:** follows the person's language in Cabanon, unless they chose
   one on the page.
 - **For anyone:** the same page is at `https://bgremove.{instance}/public/`,
-  without an account: 50 pictures an hour and 200 a week for each visitor, by
+  where the app's address leads people who are not signed in, without an
+  account: 50 pictures an hour and 200 a week for each visitor, by
   default; an admin changes both in the app's configuration. Visitors are
   told apart by a code Cabanon makes from their address, kept a week with the
   time of each picture. People behind one address share its quota. People
