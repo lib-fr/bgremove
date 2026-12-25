@@ -9,6 +9,13 @@ starts, signs people in to, and shows in its shell
   so nothing is downloaded when it runs.
 - **Language:** follows the person's language in Cabanon, unless they chose
   one on the page.
+- **For anyone:** the same page is at `https://bgremove.{instance}/public/`,
+  without an account: 50 pictures an hour and 200 a week for each visitor, by
+  default; an admin changes both in the app's configuration. Visitors are
+  told apart by a code Cabanon makes from their address, kept a week with the
+  time of each picture. People behind one address share its quota. People
+  signed in have none, and a place in the queue that visitors cannot fill.
+  Needs Cabanon with ADR 0109.
 - **Limits:** one picture at a time, 3 GB of memory, 2 CPUs. Alpha matting
   needs the most: it reduces pictures to 2 megapixels; without it they keep
   their size up to 16.

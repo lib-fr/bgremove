@@ -5,8 +5,12 @@ Exposes:
     POST /api/remove    -> multipart upload, returns the PNG cutout
     GET  /api/health    -> liveness probe
 
+In Cabanon, the same three under /public/ for people without an account, with
+a quota for each (see quota.py).
+
 The service is stateless: uploaded images are processed in memory and never
-written to disk.
+written to disk. The public quota keeps when pictures were made, not the
+pictures.
 """
 
 from __future__ import annotations
@@ -19,9 +23,9 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from ..core import (
@@ -35,6 +39,7 @@ from ..core import (
     _malloc_trim,
     remove_background,
 )
+from .quota import Usage, from_env
 
 logger = logging.getLogger("bgremove.web")
 
@@ -73,6 +78,9 @@ ALLOWED_CONTENT_TYPES = {"image/jpeg", "image/png", "image/webp", "image/bmp"}
 # Retry-After instead of the whole service being OOM-killed.
 MAX_QUEUE = _env_int("BGREMOVE_MAX_QUEUE", 8)
 
+# None unless this deployment has a public page.
+QUOTA = from_env()
+
 # Created lazily: on Python 3.9 these primitives bind to the event loop that is
 # current at construction time, which at import time is not the loop uvicorn
 # ends up running.
@@ -90,7 +98,7 @@ def _gates() -> tuple:
 
 
 @asynccontextmanager
-async def _admit():
+async def _admit(max_queue: Optional[int] = None):
     """Hold one of the MAX_CONCURRENCY inference slots, or 503 if the queue is full.
 
     Admission is decided in the event loop, before the upload is pulled into
@@ -100,9 +108,11 @@ async def _admit():
     segmentations, not by the request rate.
     """
     global _waiting
+    if max_queue is None:
+        max_queue = MAX_QUEUE
     gate, lock = _gates()
     async with lock:
-        if _waiting >= MAX_QUEUE:
+        if _waiting >= max_queue:
             logger.warning(
                 "Shedding request: %d already queued for %d slot(s).",
                 _waiting,
@@ -202,6 +212,44 @@ async def no_cache(request, call_next):
     return response
 
 
+def _quota_body(usage: Usage) -> dict:
+    return {
+        "hour_limit": usage.hour_limit,
+        "hour_left": usage.hour_left,
+        "week_limit": usage.week_limit,
+        "week_left": usage.week_left,
+        "retry_after": usage.retry_after,
+    }
+
+
+def _over_quota(usage: Usage) -> JSONResponse:
+    return JSONResponse(
+        {
+            "detail": f"No pictures left for now: {usage.hour_limit} per hour and "
+            f"{usage.week_limit} per week without an account.",
+            "quota": _quota_body(usage),
+        },
+        status_code=429,
+        headers={"Retry-After": str(usage.retry_after)},
+    )
+
+
+@app.middleware("http")
+async def public_visitors(request: Request, call_next):
+    """Everything under /public needs a visitor Cabanon named; and a visitor
+    with nothing left is told so before their upload is read."""
+    path = request.url.path
+    if path == "/public" or path.startswith("/public/"):
+        visitor = request.headers.get("x-cabanon-visitor")
+        if QUOTA is None or not visitor:
+            return JSONResponse({"detail": "Not Found"}, status_code=404)
+        if path == "/public/api/remove":
+            usage = QUOTA.usage(visitor)
+            if usage.exhausted:
+                return _over_quota(usage)
+    return await call_next(request)
+
+
 @app.get("/api/health")
 async def health(x_cabanon_locale: Optional[str] = Header(None)) -> dict:
     # async so the probe is answered on the event loop: a sync def would be
@@ -221,6 +269,34 @@ async def health(x_cabanon_locale: Optional[str] = Header(None)) -> dict:
     }
 
 
+@app.get("/public/api/health")
+async def public_health(
+    x_cabanon_visitor: str = Header(...),
+    x_cabanon_locale: Optional[str] = Header(None),
+    x_cabanon_shell_origin: Optional[str] = Header(None),
+) -> dict:
+    return {
+        **await health(x_cabanon_locale),
+        "quota": _quota_body(QUOTA.usage(x_cabanon_visitor)),
+        # Where to sign in, for no quota.
+        "sign_in": x_cabanon_shell_origin
+        and f"{x_cabanon_shell_origin}/apps/?appId=bgremove",
+    }
+
+
+@app.post("/public/api/remove")
+async def public_remove(
+    file: UploadFile = File(...),
+    model: str = Form(DEFAULT_MODEL),
+    alpha_matting: bool = Form(False),
+    background: str = Form(DEFAULT_BACKGROUND),
+    x_cabanon_visitor: str = Header(...),
+):
+    return await _remove(
+        file, model, alpha_matting, background, visitor=x_cabanon_visitor
+    )
+
+
 @app.post("/api/remove")
 async def remove_endpoint(
     file: UploadFile = File(...),
@@ -229,6 +305,17 @@ async def remove_endpoint(
     background: str = Form(DEFAULT_BACKGROUND),
 ):
     """Remove the background from an uploaded image and return PNG bytes."""
+    return await _remove(file, model, alpha_matting, background)
+
+
+async def _remove(
+    file: UploadFile,
+    model: str,
+    alpha_matting: bool,
+    background: str,
+    visitor: Optional[str] = None,
+):
+    """The work of both routes; a picture of ``visitor`` counts in their quota."""
     logger.info(
         "POST /api/remove received: filename=%r content_type=%r model=%r "
         "alpha_matting=%s background=%r",
@@ -261,7 +348,8 @@ async def remove_endpoint(
     # Everything from here on holds the upload in memory, so take an inference
     # slot first and let surplus callers queue (or be shed) while their body is
     # still spooled on disk.
-    async with _admit():
+    # Visitors fill half the queue at most, leaving room for people signed in.
+    async with _admit(max(1, MAX_QUEUE // 2) if visitor else None):
         logger.info("Reading upload body ...")
         data = await file.read()
         logger.info("Read %d bytes from upload.", len(data))
@@ -274,6 +362,13 @@ async def remove_endpoint(
                 status_code=413,
                 detail=f"Image too large (max {MAX_UPLOAD_MB} MB).",
             )
+
+        # Counted once it is a picture to work on. The check in
+        # public_visitors came before the queue: this one decides.
+        if visitor:
+            usage = QUOTA.take(visitor)
+            if usage.exhausted:
+                return _over_quota(usage)
 
         # The model download + inference is blocking and CPU-bound. Run it in a
         # threadpool so a slow first-time model download never freezes the event
@@ -310,6 +405,15 @@ async def remove_endpoint(
     )
 
 
+@app.get("/public")
+async def public_page() -> RedirectResponse:
+    # Relative: this server does not know the address people reach it at.
+    return RedirectResponse("/public/")
+
+
+app.mount(
+    "/public", StaticFiles(directory=str(_STATIC_DIR), html=True), name="public"
+)
 # Mount the SPA at the root. html=True makes "/" serve index.html.
 app.mount("/", StaticFiles(directory=str(_STATIC_DIR), html=True), name="static")
 

@@ -297,3 +297,11 @@ button.button {
     transform: rotate(360deg);
   }
 }
+
+.quota {
+  text-align: center;
+}
+
+.quota a {
+  color: inherit;
+}

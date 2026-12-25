@@ -3,5 +3,21 @@
   "title": "Background Remover configuration",
   "type": "object",
   "additionalProperties": false,
-  "properties": {}
+  "properties": {
+    "publicPerHour": {
+      "type": "integer",
+      "title": "Pictures per hour for each visitor without an account",
+      "description": "0 closes the public page's service to them.",
+      "default": 50,
+      "minimum": 0,
+      "maximum": 100000
+    },
+    "publicPerWeek": {
+      "type": "integer",
+      "title": "Pictures per week for each visitor without an account",
+      "default": 200,
+      "minimum": 0,
+      "maximum": 100000
+    }
+  }
 }

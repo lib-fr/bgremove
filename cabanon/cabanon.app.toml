@@ -3,12 +3,13 @@ manifest_version = 2
 [app]
 id = "bgremove"
 name = "Background Remover"
-version = "1.2.0"
+version = "1.3.0"
 icon = "icon.svg"
 homepage = "https://github.com/lib-fr/bgremove"
 description = "Remove the background from pictures, on this server: nothing is kept, and nothing leaves it."
 
-# bgremove's own web page, unmodified, on an origin of its own.
+# bgremove's own web page on an origin of its own, and at /public/ there for
+# anyone, with a quota for each visitor.
 [frontend]
 mode = "proxied"
 entry_path = "/"
@@ -19,11 +20,14 @@ runtime = "container"
 [backend.container]
 # Built with Nix and loaded on the server, never pulled:
 # `nix build .#cabanon-image` (see README.md). The models are inside, so
-# the app needs neither a volume nor the network.
-image = "localhost/cabanon-bgremove:1.2.0"
+# the app needs no network; the volume holds the quota's counts only.
+image = "localhost/cabanon-bgremove:1.3.0"
 port = 8000
 health_path = "/api/health"
 user = "65532:65532"
+
+[backend.container.volumes]
+data = "/data"
 
 # One picture at a time (BGREMOVE_MAX_CONCURRENCY); more wait their turn.
 [backend.resources]
@@ -31,7 +35,14 @@ memory = "3Gi"
 cpu = "2"
 
 [permissions]
-required = ["identity:read"]
+# - public:routes: the page at /public/, for people without an account;
+# - storage:volume: how many pictures each of them made in the last week;
+# - config:read: how many they may make.
+required = ["identity:read", "public:routes", "storage:volume", "config:read"]
+
+[proxy]
+# Photos are over the 1 MiB public requests may otherwise have.
+streaming = ["/public/api/"]
 
 [configuration]
 schema = "config.schema.json"

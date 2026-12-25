@@ -43,6 +43,14 @@ const TRANSLATIONS = {
     drop_no_file:
       "Couldn't read any file from the drop (drag types: {types}). Click the " +
       "box to choose files instead.",
+    quota_left:
+      "Without an account: {hour} of {hour_limit} pictures left this hour, " +
+      "{week} of {week_limit} this week.",
+    quota_over: "No pictures left. Try again {when}.",
+    quota_minutes: "in {n} min",
+    quota_hours: "in {n} h",
+    quota_days: "in {n} days",
+    sign_in: "Sign in for no limit",
     script_error: "Script error: {msg}",
     error_generic: "Error: {msg}",
   },
@@ -89,6 +97,14 @@ const TRANSLATIONS = {
     drop_no_file:
       "Impossible de lire un fichier depuis le dépôt (types : {types}). " +
       "Cliquez sur la zone pour choisir des fichiers.",
+    quota_left:
+      "Sans compte : encore {hour} images sur {hour_limit} cette heure-ci, " +
+      "{week} sur {week_limit} cette semaine.",
+    quota_over: "Plus d'images disponibles. Réessayez {when}.",
+    quota_minutes: "dans {n} min",
+    quota_hours: "dans {n} h",
+    quota_days: "dans {n} jours",
+    sign_in: "Se connecter pour ne pas avoir de limite",
     script_error: "Erreur de script : {msg}",
     error_generic: "Erreur : {msg}",
   },
@@ -129,6 +145,42 @@ function applyI18n() {
   document.querySelectorAll("[data-i18n-html]").forEach((el) => {
     el.innerHTML = t(el.dataset.i18nHtml);
   });
+  showQuota();
+}
+
+// What a visitor without an account has left, from the server; null elsewhere.
+let quota = null;
+
+function quotaOver() {
+  const minutes = Math.ceil(quota.retry_after / 60);
+  let when = t("quota_minutes", { n: minutes });
+  if (minutes >= 48 * 60) when = t("quota_days", { n: Math.ceil(minutes / 1440) });
+  else if (minutes >= 90) when = t("quota_hours", { n: Math.ceil(minutes / 60) });
+  return t("quota_over", { when });
+}
+
+function showQuota() {
+  if (!quota) return;
+  document.getElementById("quota").hidden = false;
+  document.getElementById("quota-left").textContent = quota.retry_after
+    ? quotaOver()
+    : t("quota_left", {
+        hour: Math.min(quota.hour_left, quota.week_left),
+        hour_limit: quota.hour_limit,
+        week: quota.week_left,
+        week_limit: quota.week_limit,
+      });
+}
+
+async function refreshQuota() {
+  if (!quota) return;
+  try {
+    const resp = await fetch("api/health");
+    if (resp.ok) quota = (await resp.json()).quota || quota;
+  } catch (_) {
+    /* keep the last known numbers */
+  }
+  showQuota();
 }
 
 // In Cabanon, follow the person's language there, unless they chose one here.
@@ -220,12 +272,16 @@ async function processOne(file, card) {
   form.append("alpha_matting", alphaMatting.checked ? "true" : "false");
 
   try {
-    const resp = await fetch("/api/remove", { method: "POST", body: form });
+    const resp = await fetch("api/remove", { method: "POST", body: form });
     if (!resp.ok) {
       let detail = `${resp.status} ${resp.statusText}`;
       try {
         const body = await resp.json();
         if (body && body.detail) detail = body.detail;
+        if (resp.status === 429 && body.quota) {
+          quota = body.quota;
+          detail = quotaOver();
+        }
       } catch (_) {
         /* non-JSON error body; keep the status text */
       }
@@ -308,6 +364,7 @@ async function handleFiles(fileList) {
       if (success) ok += 1;
       if (!single) setStatus(t("processing", { done, total: files.length }));
     }
+    await refreshQuota();
     const failed = done - ok;
     setStatus(
       single
@@ -592,10 +649,20 @@ window.addEventListener("paste", (e) => {
 // actually accept, rather than offering a choice that returns 400.
 (async () => {
   try {
-    const resp = await fetch("/api/health");
+    const resp = await fetch("api/health");
     if (!resp.ok) return;
-    const { models, default_model: defaultModel, locale } = await resp.json();
+    const body = await resp.json();
+    const { models, default_model: defaultModel, locale } = body;
     useHostLang(locale);
+    if (body.quota) {
+      quota = body.quota;
+      const signIn = document.getElementById("sign-in");
+      if (body.sign_in) {
+        signIn.href = body.sign_in;
+        signIn.hidden = false;
+      }
+      showQuota();
+    }
     if (!Array.isArray(models) || !models.length) return;
 
     const allowed = new Set(models);

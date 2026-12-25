@@ -115,6 +115,7 @@
               "U2NET_HOME=${cabanonModels}"
               "HOME=/tmp"
               "NUMBA_CACHE_DIR=/tmp/numba-cache"
+              "BGREMOVE_QUOTA_DB=/data/quota.db"
             ];
           };
         };
